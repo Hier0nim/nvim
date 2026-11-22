@@ -28,7 +28,7 @@ inputs:
   config.specs.colorscheme = {
     lazy = true;
     data = with pkgs.vimPlugins; [
-      kanagawa-paper
+      (kanagawa-paper.overrideAttrs { pname = "kanagawa-paper.nvim"; })
       onedarkpro-nvim
     ];
   };
