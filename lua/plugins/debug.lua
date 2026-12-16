@@ -1,27 +1,12 @@
 return {
   {
-    'nvim-nio',
+    'nvim-dap-view',
     auto_enable = true,
-    dep_of = { 'nvim-dap-ui' },
-  },
-  {
-    'nvim-dap-ui',
-    auto_enable = true,
-    dep_of = { 'nvim-dap' },
+    on_plugin = { 'nvim-dap' },
     after = function()
-      local dapui = require 'dapui'
-      dapui.setup()
-
-      local dap = require 'dap'
-      dap.listeners.after.event_initialized['dapui_config'] = function()
-        dapui.open()
-      end
-      dap.listeners.before.event_terminated['dapui_config'] = function()
-        dapui.close()
-      end
-      dap.listeners.before.event_exited['dapui_config'] = function()
-        dapui.close()
-      end
+      require('dap-view').setup {
+        auto_toggle = true,
+      }
     end,
   },
   {
@@ -48,8 +33,8 @@ return {
       vim.keymap.set('n', '<leader>dx', dap.terminate, { desc = 'DAP terminate' })
       vim.keymap.set('n', '<leader>dc', dap.run_to_cursor, { desc = 'DAP run to cursor' })
 
-      vim.keymap.set('n', '<leader>du', function() require('dapui').toggle() end, { desc = 'DAP toggle UI' })
-      vim.keymap.set({ 'n', 'x' }, '<leader>de', function() require('dapui').eval() end, { desc = 'DAP evaluate expression' })
+      vim.keymap.set('n', '<leader>du', function() require('dap-view').toggle() end, { desc = 'DAP toggle UI' })
+      vim.keymap.set({ 'n', 'x' }, '<leader>de', function() require('dap-view').hover() end, { desc = 'DAP evaluate expression' })
     end,
   },
 }

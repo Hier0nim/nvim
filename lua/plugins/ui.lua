@@ -91,7 +91,7 @@ return {
         { '<leader>d', group = 'Debug' },
         { '<leader>f', group = 'Find' },
         { '<leader>g', group = 'Git' },
-        { '<leader>m', group = 'Markdown' },
+        { '<localleader>m', group = 'Markdown' },
         { '<leader>r', group = 'Run' },
         { '<leader>t', group = 'Tests' },
         { '<leader>u', group = 'UI' },

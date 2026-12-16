@@ -21,13 +21,13 @@ vim.diagnostic.config {
 
 vim.api.nvim_create_autocmd('LspAttach', {
   group = vim.api.nvim_create_augroup('LspKeymaps', { clear = true }),
-  desc = 'LSP buffer-local keymaps and commands',
+  desc = 'Configure buffer-local LSP features',
   callback = function(args)
     local bufnr = args.buf
     local client = vim.lsp.get_client_by_id(args.data.client_id)
 
-    -- Disable hover for ruff in favor of basedpyright
-    if client and client.name == 'ruff' then
+    if not client then return end
+    if client.name == 'ruff' then
       client.server_capabilities.hoverProvider = false
     end
 
@@ -50,10 +50,18 @@ vim.api.nvim_create_autocmd('LspAttach', {
     nmap('gri', Snacks.picker.lsp_implementations, 'Goto implementation')
     nmap('grt', Snacks.picker.lsp_type_definitions, 'Goto type definition')
 
-    vim.api.nvim_buf_create_user_command(bufnr, 'Format', function()
-      nixInfo.lze.trigger_load('conform.nvim')
-      require('conform').format { lsp_format = 'fallback', async = false, timeout_ms = 3000 }
-    end, { desc = 'Format current buffer', force = true })
+    if client:supports_method('textDocument/linkedEditingRange', bufnr) then
+      vim.lsp.linked_editing_range.enable(true, { bufnr = bufnr })
+    end
+
+    if vim.bo[bufnr].filetype == 'cs' then return end -- EasyDotnet owns <leader>ci.
+    local provider = client.server_capabilities.codeActionProvider
+    local kinds = type(provider) == 'table' and provider.codeActionKinds
+    if kinds and vim.iter(kinds):any(function(kind) return vim.startswith(kind, 'source.organizeImports') end) then
+      nmap('<leader>ci', function()
+        vim.lsp.buf.code_action { context = { only = { 'source.organizeImports' } }, apply = true }
+      end, 'Organize imports')
+    end
   end,
 })
 

@@ -12,5 +12,7 @@ nixInfo.lze.load {
   { import = 'plugins.debug' },
   { import = 'plugins.dotnet' },
   { import = 'plugins.python' },
+  { import = 'plugins.testing' },
+  { import = 'plugins.futhark' },
   { import = 'plugins.shell' },
 }

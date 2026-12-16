@@ -1,4 +1,4 @@
-vim.o.background = 'dark'
+vim.o.exrc = true -- Load trusted project settings, e.g. nixd flake options.
 
 vim.opt.list = true
 vim.opt.listchars = {
@@ -7,15 +7,12 @@ vim.opt.listchars = {
   nbsp = '+',
 }
 
-vim.opt.hlsearch = true
 vim.opt.inccommand = 'split'
 vim.opt.scrolloff = 10
 
 vim.wo.number = true
 vim.wo.relativenumber = true
 vim.wo.signcolumn = 'yes'
-
-vim.o.mouse = 'a'
 
 vim.o.expandtab = true
 vim.o.tabstop = 2

@@ -38,6 +38,13 @@ do
   ---@type lzextras | lze
   nixInfo.lze = setmetatable(require 'lze', getmetatable(require 'lzextras'))
 
+  ---Non-Nix installs all categories. Nix may explicitly disable individual ones.
+  ---@param name string
+  ---@return boolean
+  function nixInfo.has_category(name)
+    return not nixInfo.isNix or nixInfo(false, 'settings', 'cats', name)
+  end
+
   ---Get the installed plugin path from nix metadata.
   ---@param name string
   ---@return string|nil
@@ -76,7 +83,7 @@ end
 ---@return table
 local function apply_for_cat(plugin)
   if nixInfo.isNix and type(plugin.for_cat) == 'string' then
-    plugin.enabled = nixInfo(false, 'settings', 'cats', plugin.for_cat)
+    plugin.enabled = nixInfo.has_category(plugin.for_cat)
   end
   return plugin
 end

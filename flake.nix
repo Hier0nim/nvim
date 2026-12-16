@@ -27,11 +27,6 @@
       flake = false;
     };
 
-    plugins-easy-dotnet-nvim = {
-      url = "github:GustavEikaas/easy-dotnet.nvim/df600029a54754d90ac35fe284b3921bb7bf1023";
-      flake = false;
-    };
-
     plugins-tiny-code-action-nvim = {
       url = "github:rachartier/tiny-code-action.nvim";
       flake = false;

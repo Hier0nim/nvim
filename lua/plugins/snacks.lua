@@ -106,10 +106,17 @@ return {
       vim.keymap.set('n', '<leader>fG', Snacks.picker.git_files, { desc = 'Git files' })
       vim.keymap.set('n', '<leader>fl', Snacks.picker.lines, { desc = 'Buffer lines' })
       vim.keymap.set('n', '<leader>fB', Snacks.picker.grep_buffers, { desc = 'Grep open buffers' })
+      vim.keymap.set('n', '<leader>fq', Snacks.picker.qflist, { desc = 'Quickfix list' })
+      vim.keymap.set('n', '<leader>fp', Snacks.picker.projects, { desc = 'Projects' })
+      vim.keymap.set('n', '<leader>fc', Snacks.picker.commands, { desc = 'Commands' })
+      vim.keymap.set('n', '<leader>fC', Snacks.picker.command_history, { desc = 'Command history' })
+      vim.keymap.set('n', '<leader>f/', Snacks.picker.search_history, { desc = 'Search history' })
 
       -- Git
       vim.keymap.set('n', '<leader>gg', Snacks.lazygit.open, { desc = 'LazyGit' })
       vim.keymap.set({ 'n', 'v' }, '<leader>gB', Snacks.gitbrowse.open, { desc = 'Git browse' })
+      vim.keymap.set('n', '<leader>gl', Snacks.picker.git_log, { desc = 'Git log' })
+      vim.keymap.set('n', '<leader>gf', Snacks.picker.git_log_file, { desc = 'Git file history' })
 
       -- Terminal
       vim.keymap.set('n', '<C-\\>', Snacks.terminal.open, { desc = 'Terminal' })

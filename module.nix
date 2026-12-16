@@ -50,8 +50,10 @@ inputs:
   };
 
   config.specs.web = {
-    data = null;
+    lazy = true;
+    data = pkgs.vimPlugins.neotest-vitest;
     runtimePkgs = with pkgs; [
+      typescript
       typescript-language-server
       vscode-langservers-extracted
       yaml-language-server
@@ -74,24 +76,35 @@ inputs:
   config.specs.dotnet = {
     lazy = true;
     data = [
-      (config.nvim-lib.neovimPlugins.easy-dotnet-nvim.overrideAttrs { pname = "easy-dotnet.nvim"; })
+      pkgs.vimPlugins.easy-dotnet-nvim
     ];
     runtimePkgs = [
       (pkgs.callPackage ./pkgs/easydotnet.nix { })
     ];
   };
 
-  config.specs.python = {
+  config.specs.futhark = {
+    data = pkgs.vimPlugins.futhark-vim;
+    runtimePkgs = [ pkgs.futhark ];
+  };
+
+  config.specs.testing = {
+    enable = lib.mkDefault (config.specs.python.enable || config.specs.web.enable);
     lazy = true;
     data = with pkgs.vimPlugins; [
-      nvim-dap-python
       neotest
-      neotest-python
+      nvim-nio
     ];
+  };
+
+  config.specs.python = {
+    lazy = true;
+    data = pkgs.vimPlugins.neotest-python;
     runtimePkgs = with pkgs; [
-      basedpyright
+      ty
       ruff
-      (python3.withPackages (ps: [ ps.debugpy ]))
+      uv
+      (if config.specs.debug.enable then python3.withPackages (ps: [ ps.debugpy ]) else python3)
     ];
   };
 
@@ -105,17 +118,18 @@ inputs:
       shellcheck
       shfmt
       zsh
-      nushell
     ];
   };
 
   config.specs.debug = {
     lazy = true;
-    data = with pkgs.vimPlugins; [
-      nvim-dap
-      nvim-dap-ui
-      nvim-nio
-    ];
+    data =
+      with pkgs.vimPlugins;
+      [
+        nvim-dap
+        nvim-dap-view
+      ]
+      ++ lib.optional config.specs.python.enable nvim-dap-python;
   };
 
   config.specs.general = {
@@ -153,6 +167,7 @@ inputs:
       colorful-menu-nvim
       lualine-nvim
       gitsigns-nvim
+      codediff-nvim
       which-key-nvim
       fidget-nvim
       conform-nvim

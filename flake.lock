@@ -2,11 +2,11 @@
   "nodes": {
     "nixpkgs": {
       "locked": {
-        "lastModified": 1794840529,
-        "narHash": "sha256-ySrWnmZB5UsZTYGHHnBjllT05O5iFjElCRS+mabtfP0=",
+        "lastModified": 1797314405,
+        "narHash": "sha256-2VVwU8LVi3pCaTKz7EF8w75z/H5ATOS0bn8xeiRgv70=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "e21fec321d73511849707a7585e4ea155ee4bf40",
+        "rev": "082643466abda56ec087bdb1279e1e1777d9c5ca",
         "type": "github"
       },
       "original": {
@@ -29,23 +29,6 @@
       "original": {
         "owner": "f-person",
         "repo": "auto-dark-mode.nvim",
-        "type": "github"
-      }
-    },
-    "plugins-easy-dotnet-nvim": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1789468211,
-        "narHash": "sha256-1F1IXv3lNC7PP+fQESrQtx/7YTrMgl2SGRIAZzuxUQI=",
-        "owner": "GustavEikaas",
-        "repo": "easy-dotnet.nvim",
-        "rev": "df600029a54754d90ac35fe284b3921bb7bf1023",
-        "type": "github"
-      },
-      "original": {
-        "owner": "GustavEikaas",
-        "repo": "easy-dotnet.nvim",
-        "rev": "df600029a54754d90ac35fe284b3921bb7bf1023",
         "type": "github"
       }
     },
@@ -149,7 +132,6 @@
       "inputs": {
         "nixpkgs": "nixpkgs",
         "plugins-auto-dark-mode-nvim": "plugins-auto-dark-mode-nvim",
-        "plugins-easy-dotnet-nvim": "plugins-easy-dotnet-nvim",
         "plugins-lze": "plugins-lze",
         "plugins-lzextras": "plugins-lzextras",
         "plugins-markdown-plus-nvim": "plugins-markdown-plus-nvim",

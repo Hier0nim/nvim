@@ -25,9 +25,9 @@ return {
         ---@return string
         local function next_hunk()
           if vim.wo.diff then
-            return ']h'
+            return ']c'
           end
-          vim.schedule(gs.next_hunk)
+          vim.schedule(function() gs.nav_hunk 'next' end)
           return '<Ignore>'
         end
 
@@ -35,9 +35,9 @@ return {
         ---@return string
         local function prev_hunk()
           if vim.wo.diff then
-            return '[h'
+            return '[c'
           end
-          vim.schedule(gs.prev_hunk)
+          vim.schedule(function() gs.nav_hunk 'prev' end)
           return '<Ignore>'
         end
 
@@ -94,6 +94,15 @@ return {
         },
         on_attach = on_attach,
       }
+    end,
+  },
+  {
+    'codediff.nvim',
+    auto_enable = true,
+    -- CodeDiff defers loading its native library until the first command.
+    lazy = false,
+    after = function()
+      vim.keymap.set('n', '<leader>gC', '<cmd>CodeDiff<CR>', { desc = 'Review changes in CodeDiff' })
     end,
   },
 }

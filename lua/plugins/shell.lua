@@ -1,37 +1,34 @@
+---Run the saved script using its shebang or Neovim's detected dialect.
+local function run_script()
+  local file = vim.api.nvim_buf_get_name(0)
+  local cmd = { file }
+  if vim.fn.executable(file) == 0 or not vim.fn.getline(1):match '^#!' then
+    local shell = vim.b.is_bash == 1 and 'bash' or vim.b.is_kornshell == 1 and 'ksh' or vim.bo.filetype
+    table.insert(cmd, 1, shell)
+  end
+  Snacks.terminal(cmd, { auto_close = false })
+end
+
+if nixInfo.has_category 'shell' then
+  vim.api.nvim_create_autocmd('FileType', {
+    pattern = { 'sh', 'bash', 'zsh' },
+    callback = function(args)
+      vim.keymap.set('n', '<leader>rr', run_script, { buffer = args.buf, desc = 'Run current file' })
+    end,
+  })
+end
+
 return {
   {
     'nvim-lint',
     auto_enable = true,
-    ft = { 'sh', 'bash', 'zsh', 'nu' },
-    ---Configure nvim-lint for zsh and buffer-local shell keymaps.
+    ft = 'zsh',
     after = function()
-      local lint = require 'lint'
-
-      lint.linters_by_ft = {
-        sh = { 'shellcheck' },
-        bash = { 'shellcheck' },
-        zsh = { 'zsh' },
-      }
-
+      -- bashls already runs ShellCheck for sh and bash.
       vim.api.nvim_create_autocmd('BufWritePost', {
-        group = vim.api.nvim_create_augroup('NvimLint', { clear = true }),
-        desc = 'Run linter on save',
-        callback = function()
-          if lint.linters_by_ft[vim.bo.filetype] then lint.try_lint() end
-        end,
-      })
-
-      vim.api.nvim_create_autocmd('FileType', {
-        group = vim.api.nvim_create_augroup('ShellKeymaps', { clear = true }),
-        pattern = { 'sh', 'bash', 'zsh', 'nu' },
-        desc = 'Buffer-local shell keymaps',
+        desc = 'Check Zsh syntax',
         callback = function(args)
-          local opts = { buffer = args.buf }
-
-          vim.keymap.set('n', '<leader>rr', function()
-            local shell = ({ sh = 'sh', bash = 'bash', zsh = 'zsh', nu = 'nu' })[vim.bo.filetype]
-            Snacks.terminal({ shell, vim.api.nvim_buf_get_name(0) })
-          end, vim.tbl_extend('force', opts, { desc = 'Run current file' }))
+          if vim.bo[args.buf].filetype == 'zsh' then require('lint').try_lint 'zsh' end
         end,
       })
     end,

@@ -3,7 +3,7 @@
   pkgs,
 }:
 let
-  version = "3.4.26";
+  version = "3.4.42";
 in
 (pkgs.dotnetCorePackages.buildDotnetGlobalTool.override {
   fetchNupkg = args:
@@ -30,7 +30,7 @@ in
   inherit version;
   executables = [ "dotnet-easydotnet" ];
 
-  nugetSha256 = "11d96mjnsi6369zlziynh1dqjvzjsp8jgnlgwqlljni7kv636zja";
+  nugetSha256 = "05vx4q4yc0jw5xpyrqafswyr04h4qymq96szdz6g1pkcb6pgbipb";
 
   # Roslyn needs a matching libssl/libcrypto pair ahead of nix-ld's libraries.
   makeWrapperArgs = [

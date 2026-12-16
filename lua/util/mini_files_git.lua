@@ -9,100 +9,53 @@ function M.setup(MiniFiles)
   end
   did_setup = true
 
-  local ns_mini_files_git = vim.api.nvim_create_namespace 'mini_files_git'
-  local uv = vim.uv or vim.loop
+  local api, uv = vim.api, vim.uv
+  local ns = api.nvim_create_namespace 'mini_files_git'
+  local group = api.nvim_create_augroup('MiniFilesGit', { clear = true })
+  local explorers, views, windows = {}, {}, {}
+  local directories, repos = {}, {}
+  local timer, sorted_path
+  local interval = 30000
+  local has_git = vim.fn.executable 'git' == 1
+  local reconcile_queued, updating = false, false
 
-  ---@type table<string, { time_ms: number, status_map: table<string, string> }>
-  local git_status_cache = {}
-  ---@type table<string, { running: boolean, pending: boolean }>
-  local git_requests = {}
-  ---@type table<integer, { dir: string, repo: string|nil }>
-  local active_buffers = {}
-  ---@type table<integer, string[]>
-  local clean_directory_lines = {}
-  ---@type table<string, userdata>
-  local directory_watchers = {}
-  ---@type table<string, userdata[]>
-  local repository_watchers = {}
-  ---@type table<integer, userdata>
-  local overlay_timers = {}
-  ---@type table<string, userdata>
-  local git_timers = {}
-  local refresh_timer = nil
-  ---@type table<string, number>
-  local fallback_refresh_ms = {}
-
-  local cache_timeout_ms = 30000
-  local debounce_ms = 100
-  local fallback_interval_ms = 30000
-
-  ---@param name string
-  ---@return integer
-  local function augroup(name)
-    return vim.api.nvim_create_augroup('MiniFiles_' .. name, { clear = true })
-  end
-
-  ---@param timer userdata|nil
-  local function close_timer(timer)
-    if not timer or timer:is_closing() then
-      return
-    end
-    timer:stop()
-    timer:close()
-  end
-
-  ---@param handle userdata|nil
-  local function close_handle(handle)
-    if not handle or handle:is_closing() then
-      return
-    end
+  local function close(handle)
     handle:stop()
     handle:close()
   end
 
-  ---@param path string
-  ---@return boolean
-  local function is_symlink(path)
-    local stat = uv.fs_lstat(path)
-    return stat ~= nil and stat.type == 'link'
+  local function parent(path)
+    local dir = path:match '^(.*)/[^/]+$'
+    return dir == '' and '/' or dir
   end
 
-  ---@return number
-  local function now_ms()
-    return uv.hrtime() / 1000000
+  local function relative(path, root)
+    return path:sub(#root + (root == '/' and 1 or 2))
   end
 
-  ---@param path string|nil
-  ---@return string|nil
-  local function normalize(path)
-    if not path or path == '' then
-      return nil
-    end
-    return vim.fs.normalize(path)
-  end
-
-  ---Use cached status only, inheriting ignored status from explicitly ignored directories.
-  ---@param entry table
-  ---@return string|nil
-  local function get_entry_status(entry)
-    local path = normalize(entry.path)
-    local best_root, status_map, relative
-    for root, cached in pairs(git_status_cache) do
-      local prefix = root == '/' and '/' or (root .. '/')
-      if path and vim.startswith(path, prefix) and (not best_root or #root > #best_root) then
-        best_root, status_map, relative = root, cached.status_map, path:sub(#prefix + 1)
+  local function cached_repo(dir)
+    while dir do
+      if repos[dir] then
+        return repos[dir]
       end
+      dir = parent(dir)
     end
-    if not status_map then
-      return nil
-    end
-    if status_map[relative] then
-      return status_map[relative]
-    end
-    for slash in relative:gmatch '()/' do
-      if status_map[relative:sub(1, slash - 1)] == '!!' then
+  end
+
+  local function ignored_ancestor(status, dir)
+    while dir do
+      if status[dir] == '!!' then
         return '!!'
       end
+      dir = parent(dir)
+    end
+  end
+
+  local function entry_status(entry)
+    local repo = cached_repo(parent(entry.path))
+    if repo and repo.status then
+      local path = relative(entry.path, repo.root)
+      return repo.status[path] or ignored_ancestor(repo.status, parent(path))
     end
   end
 
@@ -123,15 +76,10 @@ function M.setup(MiniFiles)
     vim.api.nvim_set_hl(0, 'MiniFilesUntracked', { fg = fg })
   end
   set_untracked_highlight()
-  vim.api.nvim_create_autocmd('ColorScheme', { group = augroup 'colours', callback = set_untracked_highlight })
-
-  local function is_muted(entry)
-    local status = get_entry_status(entry)
-    return vim.startswith(entry.name, '.') or status == '??' or status == '!!'
-  end
+  vim.api.nvim_create_autocmd('ColorScheme', { group = group, callback = set_untracked_highlight })
 
   MiniFiles.config.content.highlight = function(entry)
-    local status = get_entry_status(entry)
+    local status = entry_status(entry)
     if status == '!!' then
       return 'NonText'
     end
@@ -141,123 +89,65 @@ function M.setup(MiniFiles)
     return status == '??' and 'MiniFilesUntracked' or MiniFiles.default_highlight(entry)
   end
   MiniFiles.config.content.sort = function(entries)
+    -- MiniFiles skips sorting when it redisplays a cached directory.
+    sorted_path = entries[1] and parent(entries[1].path)
     local dots, normal, ignored = {}, {}, {}
     for _, entry in ipairs(entries) do
-      local group = get_entry_status(entry) == '!!' and ignored or (vim.startswith(entry.name, '.') and dots or normal)
-      table.insert(group, entry)
+      local bucket = entry_status(entry) == '!!' and ignored or (vim.startswith(entry.name, '.') and dots or normal)
+      bucket[#bucket + 1] = entry
     end
-    -- Git changes do not move working files; retain native ordering within each group.
     local sorted = vim.list_extend(MiniFiles.default_sort(dots), MiniFiles.default_sort(normal))
     return vim.list_extend(sorted, MiniFiles.default_sort(ignored))
   end
 
-  ---@param path string|nil
-  ---@return string|nil
-  local function get_repo_root(path)
-    path = normalize(path)
-    if not path then
-      return nil
+  local function read_relative(dir, filename, pattern)
+    local ok, lines = pcall(vim.fn.readfile, dir .. '/' .. filename, '', 1)
+    local path = ok and lines[1]
+    if path and pattern then
+      path = path:match(pattern)
     end
-
-    local stat = uv.fs_stat(path)
-    local search_from = stat and stat.type ~= 'directory' and vim.fs.dirname(path) or path
-    return normalize(vim.fs.root(search_from, '.git'))
+    if not path or path == '' then
+      return
+    end
+    return vim.fs.normalize(vim.startswith(path, '/') and path or dir .. '/' .. path)
   end
 
-  ---Resolve a linked worktree's .git file without starting another Git process.
-  ---@param repo_root string
-  ---@return string|nil
-  local function get_git_dir(repo_root)
-    local marker = repo_root .. '/.git'
-    local stat = uv.fs_stat(marker)
-    if not stat then
-      return nil
-    end
-    if stat.type == 'directory' then
-      return normalize(marker)
-    end
+  local symbols = {
+    [' M'] = { '~', 'MiniDiffSignChange' },
+    ['M '] = { '≈', 'MiniDiffSignChange' },
+    ['MM'] = { '≋', 'MiniDiffSignChange' },
+    ['A '] = { '+', 'MiniDiffSignAdd' },
+    ['AA'] = { '✚', 'MiniDiffSignAdd' },
+    ['D '] = { '−', 'MiniDiffSignDelete' },
+    ['AM'] = { '⊕', 'MiniDiffSignChange' },
+    ['AD'] = { '⊖', 'MiniDiffSignChange' },
+    ['R '] = { '➜', 'MiniDiffSignChange' },
+    ['U '] = { '‼', 'MiniDiffSignChange' },
+    ['UU'] = { '⇆', 'MiniDiffSignAdd' },
+    ['UA'] = { '⊗', 'MiniDiffSignAdd' },
+    ['??'] = { '?', 'MiniDiffSignDelete' },
+  }
 
-    local ok, lines = pcall(vim.fn.readfile, marker, '', 1)
-    local git_dir = ok and lines[1] and lines[1]:match '^gitdir:%s*(.+)%s*$' or nil
-    if not git_dir then
-      return nil
-    end
-    if not vim.startswith(git_dir, '/') then
-      git_dir = repo_root .. '/' .. git_dir
-    end
-    return normalize(git_dir)
-  end
-
-  ---@param git_dir string
-  ---@return string|nil
-  local function get_common_git_dir(git_dir)
-    local ok, lines = pcall(vim.fn.readfile, git_dir .. '/commondir', '', 1)
-    local common_dir = ok and lines[1] or nil
-    if not common_dir or common_dir == '' then
-      return nil
-    end
-    if not vim.startswith(common_dir, '/') then
-      common_dir = git_dir .. '/' .. common_dir
-    end
-    return normalize(common_dir)
-  end
-
-  ---@param buf_id integer
-  ---@return string|nil
-  local function get_mini_dir(buf_id)
-    if not vim.api.nvim_buf_is_valid(buf_id) then
-      return nil
-    end
-
-    local name = vim.api.nvim_buf_get_name(buf_id)
-    if not name or name == '' then
-      return nil
-    end
-    return normalize(name:gsub('^minifiles://%d+/', ''))
-  end
-
-  ---@param status string
-  ---@param symlink boolean
-  ---@return string sign_text
-  ---@return string hl_group
-  local function map_symbols(status, symlink)
-    local exact = {
-      [' M'] = { '~', 'MiniDiffSignChange' },
-      ['M '] = { '≈', 'MiniDiffSignChange' },
-      ['MM'] = { '≋', 'MiniDiffSignChange' },
-      ['A '] = { '+', 'MiniDiffSignAdd' },
-      ['AA'] = { '✚', 'MiniDiffSignAdd' },
-      ['D '] = { '−', 'MiniDiffSignDelete' },
-      ['AM'] = { '⊕', 'MiniDiffSignChange' },
-      ['AD'] = { '⊖', 'MiniDiffSignChange' },
-      ['R '] = { '➜', 'MiniDiffSignChange' },
-      ['U '] = { '‼', 'MiniDiffSignChange' },
-      ['UU'] = { '⇆', 'MiniDiffSignAdd' },
-      ['UA'] = { '⊗', 'MiniDiffSignAdd' },
-      ['??'] = { '?', 'MiniDiffSignDelete' },
-    }
-    local result = exact[status]
+  local function sign_for(status, path)
+    local result = symbols[status]
     if not result then
       local index, worktree = status:sub(1, 1), status:sub(2, 2)
       if index == 'U' or worktree == 'U' then
-        result = { '‼', 'MiniDiffSignChange' }
+        result = symbols['U ']
       elseif index == 'R' or index == 'C' then
-        result = { '➜', 'MiniDiffSignChange' }
+        result = symbols['R ']
       elseif index == 'D' or worktree == 'D' then
-        result = { '−', 'MiniDiffSignDelete' }
+        result = symbols['D ']
       elseif index == 'A' then
-        result = { '+', 'MiniDiffSignAdd' }
+        result = symbols['A ']
       else
-        result = { '~', 'MiniDiffSignChange' }
+        result = symbols[' M']
       end
     end
-
-    local symbol, hl_group = result[1], result[2]
-    if symlink then
-      symbol = '@' .. symbol
-      hl_group = 'MiniDiffSignDelete'
+    if (uv.fs_lstat(path) or {}).type == 'link' then
+      return '@' .. result[1], 'MiniDiffSignDelete'
     end
-    return symbol, hl_group
+    return unpack(result)
   end
 
   ---Parse NUL-delimited porcelain v1, whose paths are unquoted and may contain newlines.
@@ -287,16 +177,14 @@ function M.setup(MiniFiles)
         offset = source_end + 1
       end
 
-      if status == '!!' and file_path ~= '' then
-        -- Never promote an ignored child to its parent. --ignored=matching emits
-        -- ignored directories themselves, so descendants can inherit on lookup.
+      if #status == 2 and file_path ~= '' then
         status_map[file_path] = status
-      elseif #status == 2 and file_path ~= '' then
-        local current = ''
-        for part in file_path:gmatch '[^/]+' do
-          current = current == '' and part or (current .. '/' .. part)
-          if current == file_path or not status_map[current] then
-            status_map[current] = status
+        -- An ignored child does not make its parent ignored.
+        if status ~= '!!' then
+          local dir = parent(file_path)
+          while dir do
+            status_map[dir] = status_map[dir] or status
+            dir = parent(dir)
           end
         end
       end
@@ -305,442 +193,637 @@ function M.setup(MiniFiles)
     return status_map
   end
 
-  ---@param buf_id integer
-  local function clear_git_marks(buf_id)
-    pcall(vim.api.nvim_buf_clear_namespace, buf_id, ns_mini_files_git, 0, -1)
+  local function children_by_dir(status)
+    local dirs = {}
+    for path, code in pairs(status) do
+      local dir, name = path:match '^(.*)/([^/]+)$'
+      dir, name = dir or '', name or path
+      dirs[dir] = dirs[dir] or {}
+      dirs[dir][name] = code
+    end
+    return dirs
   end
 
-  ---@param buf_id integer
-  ---@param repo_root string
-  ---@param status_map table<string, string>
-  local function update_mini_with_git(buf_id, repo_root, status_map)
-    vim.schedule(function()
-      local active = active_buffers[buf_id]
-      if not active or active.repo ~= repo_root or not vim.api.nvim_buf_is_valid(buf_id) then
-        return
+  local empty = {}
+
+  local function stamp(path)
+    local stat = uv.fs_stat(path)
+    if not stat then
+      return false
+    end
+    local m, c = stat.mtime, stat.ctime
+    return ('%s:%s:%s:%s:%s:%s:%s'):format(stat.type, stat.ino, stat.size, m.sec, m.nsec, c.sec, c.nsec)
+  end
+
+  local function is_clean(view)
+    if not api.nvim_buf_is_loaded(view.buf) then
+      return true
+    end
+    local tick = api.nvim_buf_get_changedtick(view.buf)
+    if view.clean_tick == tick then
+      return true
+    end
+    if not vim.deep_equal(view.lines, api.nvim_buf_get_lines(view.buf, 0, -1, false)) then
+      return false
+    end
+    view.clean_tick = tick
+    return true
+  end
+
+  local function repo_dir(view, repo)
+    return view.path == repo.root and '' or relative(view.path, repo.root)
+  end
+
+  local function paint(view)
+    local repo = view.repo
+    if not view.directory or not repo or not repo.status then
+      return
+    end
+    local tick = api.nvim_buf_get_changedtick(view.buf)
+    local children = repo.children[repo_dir(view, repo)] or empty
+    if tick == view.paint_tick and vim.deep_equal(children, view.painted_children) then
+      return
+    end
+
+    local candidates, marks = {}, {}
+    for name, status in pairs(children) do
+      if status ~= '!!' then
+        candidates[(name:gsub('\n', '<NL>'))] = true
       end
+    end
+    if next(candidates) then
+      local prefix = repo.root == '/' and '/' or repo.root .. '/'
+      local clean = is_clean(view)
+      local lines = clean and view.lines or api.nvim_buf_get_lines(view.buf, 0, -1, false)
+      for row, line in ipairs(lines) do
+        local col = line:match '^/%d+/.-/()'
+        if col and (not clean or candidates[line:sub(col)]) then
+          local entry = MiniFiles.get_fs_entry(view.buf, row)
+          local status = entry and entry.path and vim.startswith(entry.path, prefix) and repo.status[relative(entry.path, repo.root)]
+          if status and status ~= '!!' then
+            local sign, hl = sign_for(status, entry.path)
+            local name_hl = not vim.startswith(entry.name, '.') and status ~= '??' and line:sub(col) == entry.name:gsub('\n', '<NL>')
+            marks[#marks + 1] = { row - 1, col - 1, #line, sign, hl, name_hl }
+          end
+        end
+      end
+    end
+    if tick ~= view.paint_tick or not vim.deep_equal(view.marks, marks) then
+      if view.marks and #view.marks > 0 then
+        api.nvim_buf_clear_namespace(view.buf, ns, 0, -1)
+      end
+      for _, mark in ipairs(marks) do
+        local row, col, end_col, sign, hl, name_hl = unpack(mark)
+        api.nvim_buf_set_extmark(view.buf, ns, row, 0, { sign_text = sign, sign_hl_group = hl, priority = 2 })
+        if name_hl then
+          api.nvim_buf_set_extmark(view.buf, ns, row, col, { end_col = end_col, hl_group = hl, priority = 103 })
+        end
+      end
+    end
+    view.paint_tick, view.painted_children, view.marks = tick, children, marks
+  end
 
-      clear_git_marks(buf_id)
-      local line_count = vim.api.nvim_buf_line_count(buf_id)
-      local lines = vim.api.nvim_buf_get_lines(buf_id, 0, line_count, false)
-      local prefix = repo_root == '/' and '/' or (repo_root .. '/')
+  local function class(status, name)
+    if status == '!!' then
+      return '!!'
+    end
+    if status == '??' and not vim.startswith(name, '.') then
+      return '??'
+    end
+  end
 
-      for line_number = 1, line_count do
-        local ok, entry = pcall(MiniFiles.get_fs_entry, buf_id, line_number)
-        if not ok or not entry or not entry.path then
+  local function classification(view, repo)
+    if not repo or not repo.status then
+      return empty
+    end
+    local dir = repo_dir(view, repo)
+    return repo.children[dir] or empty, ignored_ancestor(repo.status, dir)
+  end
+
+  local function classification_changed(view)
+    if not view.directory then
+      return false
+    end
+    local current, inherited = classification(view, view.repo)
+    local previous, old_inherited = view.classified or empty, view.inherited
+    if inherited == old_inherited and vim.deep_equal(current, previous) then
+      return false
+    end
+    local function differs(name)
+      return (not view.explorer.hide_dots or not vim.startswith(name, '.'))
+        and class(previous[name] or old_inherited, name) ~= class(current[name] or inherited, name)
+        and uv.fs_lstat(view.path .. '/' .. name) ~= nil
+    end
+    if inherited ~= old_inherited then
+      local scan = uv.fs_scandir(view.path)
+      local name = scan and uv.fs_scandir_next(scan)
+      while name do
+        if differs(name) then
+          return true
+        end
+        name = uv.fs_scandir_next(scan)
+      end
+    else
+      for name in pairs(current) do
+        if differs(name) then
+          return true
+        end
+      end
+      for name in pairs(previous) do
+        if not current[name] and differs(name) then
+          return true
+        end
+      end
+    end
+    view.classified, view.inherited = current, inherited
+    return false
+  end
+
+  local function filter(explorer)
+    return function(entry)
+      return (not explorer.hide_dots or not vim.startswith(entry.name, '.'))
+        and (not explorer.hide_ignored or entry_status(entry) ~= '!!')
+        and (MiniFiles.config.content.filter or MiniFiles.default_filter)(entry)
+    end
+  end
+
+  local function refresh(explorer, toggle)
+    for _, view in pairs(explorer.views) do
+      if view.directory and not is_clean(view) then
+        return false
+      end
+    end
+    if toggle then
+      explorer[toggle] = not explorer[toggle]
+    end
+
+    -- A content option forces a reread without applying edits. MiniFiles
+    -- preserves cursors by name, but only disables undo for new buffers.
+    local undo = {}
+    updating = true
+    local ok, err = xpcall(function()
+      for buf, view in pairs(explorer.views) do
+        if view.directory and api.nvim_buf_is_loaded(buf) then
+          local opts = { buf = buf, scope = 'local' }
+          undo[buf] = api.nvim_get_option_value('undolevels', opts)
+          api.nvim_set_option_value('undolevels', -1, opts)
+        end
+      end
+      local content = toggle and { filter = filter(explorer) } or { sort = MiniFiles.config.content.sort }
+      MiniFiles.refresh { content = content }
+    end, debug.traceback)
+    local restore_error
+    for buf, levels in pairs(undo) do
+      if api.nvim_buf_is_valid(buf) then
+        local restored, message = pcall(api.nvim_set_option_value, 'undolevels', levels, { buf = buf, scope = 'local' })
+        if not restored then
+          restore_error = restore_error or message
+        end
+      end
+    end
+    updating = false
+    if not ok or restore_error then
+      if toggle then
+        explorer[toggle] = not explorer[toggle]
+      end
+      error(not ok and err or restore_error)
+    end
+    explorer.pending = false
+    return true
+  end
+
+  local queue_work
+
+  local function request_status(repo)
+    repo.dirty = false
+    if not uv.fs_stat(repo.root) then
+      return
+    end
+    repo.running = true
+    local started = pcall(
+      vim.system,
+      {
+        'git',
+        '--no-optional-locks',
+        'status',
+        '--porcelain=v1',
+        '-z',
+        '--untracked-files=all',
+        '--ignored=matching',
+        '--ignore-submodules=none',
+      },
+      { cwd = repo.root, timeout = 3000 },
+      vim.schedule_wrap(function(result)
+        if repos[repo.root] ~= repo then
+          return
+        end
+        repo.running = false
+        if result.code == 0 and type(result.stdout) == 'string' then
+          if result.stdout ~= repo.stdout then
+            repo.stdout = result.stdout
+            repo.status = parse_git_status(result.stdout)
+            repo.children = children_by_dir(repo.status)
+          end
+        else
+          -- A later filesystem event or fallback can retry; don't loop on failure.
+          repo.dirty = false
+        end
+        queue_work(0)
+      end)
+    )
+    if not started then
+      repo.running = false
+      queue_work(0)
+    end
+  end
+
+  local function check(view)
+    if view.stamp ~= stamp(view.path) then
+      view.pending, view.explorer.pending = true, true
+    end
+  end
+
+  local function work()
+    for _, buf in pairs(windows) do
+      local view = views[buf]
+      if view and view.watch then
+        local repo = view.repo
+        if view.watch.dirty then
+          check(view)
+          if repo then
+            repo.dirty = true
+          end
+        end
+        if (not repo or not repo.running and not repo.dirty) and classification_changed(view) then
+          view.pending, view.explorer.pending = true, true
+        end
+      end
+    end
+    for _, dir in pairs(directories) do
+      dir.dirty = false
+    end
+    for _, repo in pairs(repos) do
+      if repo.dirty and not repo.running then
+        request_status(repo)
+      end
+    end
+    local explorer = explorers[api.nvim_get_current_tabpage()]
+    if explorer and explorer.pending then
+      explorer.pending = false
+      for _, view in pairs(explorer.views) do
+        if view.pending then
+          explorer.pending = true
           break
         end
-
-        local entry_path = normalize(entry.path)
-        local relative_path = entry_path and vim.startswith(entry_path, prefix) and entry_path:sub(#prefix + 1) or nil
-        local status = relative_path and status_map[relative_path] or nil
-        if status and status ~= '!!' then
-          local sign_text, hl_group = map_symbols(status, is_symlink(entry.path))
-          vim.api.nvim_buf_set_extmark(buf_id, ns_mini_files_git, line_number - 1, 0, {
-            sign_text = sign_text,
-            sign_hl_group = hl_group,
-            priority = 2,
-          })
-
-          local line = lines[line_number]
-          local name_start_col = line and line:find(entry.name, 1, true) or nil
-          if name_start_col and not is_muted(entry) then
-            vim.api.nvim_buf_set_extmark(buf_id, ns_mini_files_git, line_number - 1, name_start_col - 1, {
-              end_col = name_start_col + #entry.name - 1,
-              hl_group = hl_group,
-            })
-          end
+      end
+    end
+    if explorer and explorer.pending and api.nvim_get_mode().mode == 'n' and MiniFiles.get_explorer_state() then
+      local waiting = false
+      for _, buf in pairs(windows) do
+        local view = views[buf]
+        if view and view.explorer == explorer and view.repo and (view.repo.dirty or view.repo.running) then
+          waiting = true
         end
       end
-    end)
-  end
-
-  local request_git_status
-  local queue_filesystem_refresh
-
-  ---Apply the latest status to every active view in this repository.
-  ---@param repo_root string
-  ---@param status_map table<string, string>
-  local function update_repo_views(repo_root, status_map)
-    for buf_id, active in pairs(active_buffers) do
-      if active.repo == repo_root then
-        update_mini_with_git(buf_id, repo_root, status_map)
+      if not waiting then
+        refresh(explorer)
+      end
+    end
+    for _, buf in pairs(windows) do
+      local view = views[buf]
+      if view then
+        paint(view)
       end
     end
   end
 
-  ---Run at most one status process per repository; one trailing request absorbs changes during a run.
-  ---@param repo_root string
-  request_git_status = function(repo_root)
-    if not repository_watchers[repo_root] then
+  queue_work = function(delay)
+    timer = timer or assert(uv.new_timer())
+    if delay == 0 and timer:is_active() then
       return
     end
-
-    local request = git_requests[repo_root] or { running = false, pending = false }
-    git_requests[repo_root] = request
-    if request.running then
-      request.pending = true
-      return
-    end
-    request.running = true
-
-    vim.system({
-      'git',
-      '--no-optional-locks',
-      'status',
-      '--porcelain=v1',
-      '-z',
-      '--untracked-files=all',
-      '--ignored=matching',
-      '--ignore-submodules=none',
-    }, { cwd = repo_root }, function(result)
-      vim.schedule(function()
-        -- Teardown removes the request object. Checking its identity also prevents
-        -- an older process from publishing after the same repository is reopened.
-        if git_requests[repo_root] ~= request or not repository_watchers[repo_root] then
-          return
-        end
-
-        request.running = false
-        if result.code == 0 and type(result.stdout) == 'string' then
-          local status_map = parse_git_status(result.stdout)
-          local refreshed_ms = now_ms()
-          local previous = git_status_cache[repo_root]
-          local changed = not previous or not vim.deep_equal(previous.status_map, status_map)
-          git_status_cache[repo_root] = { time_ms = refreshed_ms, status_map = status_map }
-          fallback_refresh_ms[repo_root] = refreshed_ms
-          update_repo_views(repo_root, status_map)
-          if changed then
-            queue_filesystem_refresh()
-          end
-        end
-
-        if request.pending then
-          request.pending = false
-          request_git_status(repo_root)
-        end
-      end)
-    end)
-  end
-
-  ---@param repo_root string
-  local function queue_git_refresh(repo_root)
-    -- Keep classification stable while the async refresh is in flight.
-    if git_status_cache[repo_root] then
-      git_status_cache[repo_root].time_ms = 0
-    end
-    close_timer(git_timers[repo_root])
-
-    local timer = uv.new_timer()
-    git_timers[repo_root] = timer
+    local current = timer
     timer:start(
-      debounce_ms,
+      delay or 100,
       0,
       vim.schedule_wrap(function()
-        if git_timers[repo_root] ~= timer then
-          return
+        if timer == current and not current:is_active() then
+          work()
         end
-        close_timer(timer)
-        git_timers[repo_root] = nil
-        request_git_status(repo_root)
       end)
     )
   end
 
-  ---@param buf_id integer
-  local function update_git_status(buf_id)
-    local active = active_buffers[buf_id]
-    if not active or not active.repo then
-      clear_git_marks(buf_id)
-      return
+  local function watch(path, callback)
+    local handle = assert(uv.new_fs_event())
+    local on_event = vim.schedule_wrap(function(err)
+      if not handle:is_closing() then
+        callback(err)
+      end
+    end)
+    if handle:start(path, {}, on_event) then
+      return handle
     end
+    close(handle)
+  end
 
-    local cached = git_status_cache[active.repo]
-    if cached then
-      update_mini_with_git(buf_id, active.repo, cached.status_map)
+  local function identity(path, include_file)
+    local stat = uv.fs_stat(path)
+    if stat and stat.type == 'directory' then
+      return stat.dev .. ':' .. stat.ino
     end
-    if not cached or (now_ms() - cached.time_ms) >= cache_timeout_ms then
-      request_git_status(active.repo)
+    if stat and include_file then
+      return stamp(path)
     end
   end
 
-  local sync_active_views
+  local function directory_watch(path, previous)
+    local id = identity(path)
+    if previous and previous.id == id and (not id or previous.handle and not previous.broken) then
+      return previous
+    end
+    if previous and previous.handle then
+      close(previous.handle)
+    end
+    local dir = { id = id, dirty = true, last_check = uv.now() }
+    if id then
+      dir.handle = watch(path, function(err)
+        dir.broken, dir.dirty = dir.broken or err ~= nil, true
+        queue_work()
+      end)
+    end
+    return dir
+  end
 
-  ---Refresh directory contents without interpreting or applying MiniFiles edits.
-  ---All MiniFiles buffers are checked because explorer views can be hidden.
-  local function refresh_explorers()
-    -- mini.files uses nofile scratch buffers: 'modified' stays false even
-    -- with pending filename edits. Compare native content, not TextChanged
-    -- counts, so hidden buffers and edits restored to clean are handled too.
-    for buf_id, clean_lines in pairs(clean_directory_lines) do
-      if vim.api.nvim_buf_is_loaded(buf_id) and not vim.deep_equal(clean_lines, vim.api.nvim_buf_get_lines(buf_id, 0, -1, false)) then
+  local function close_repo(repo)
+    for _, watcher in pairs(repo.watches) do
+      close(watcher.handle)
+    end
+  end
+
+  local function repo_watch(root, previous)
+    local marker = root .. '/.git'
+    local marker_id = identity(marker, true)
+    if previous and previous.marker_id == marker_id then
+      for path, watcher in pairs(previous.watches) do
+        if watcher.id ~= identity(path) then
+          previous.broken = true
+        end
+      end
+      if not previous.broken then
+        return previous
+      end
+    end
+    if previous then
+      close_repo(previous)
+    end
+    local repo = { root = root, watches = {}, dirty = true, marker_id = marker_id }
+    -- Linked worktrees point to a separate index and a shared Git directory.
+    local git = identity(marker) and marker or read_relative(root, '.git', '^gitdir:%s*(.-)%s*$')
+    local function add(path)
+      local id = identity(path)
+      local handle = id and watch(path, function(err)
+        repo.broken, repo.dirty = repo.broken or err ~= nil, true
+        queue_work()
+      end)
+      if handle then
+        repo.watches[path] = { id = id, handle = handle }
+      else
+        repo.broken = true
+      end
+    end
+    if git then
+      add(git)
+      local common = read_relative(git, 'commondir')
+      if common and common ~= git then
+        add(common)
+      end
+    end
+    return repo
+  end
+
+  local function reconcile()
+    reconcile_queued = false
+    local dirs, roots, shown = {}, {}, {}
+    for win, buf in pairs(windows) do
+      local view = views[buf]
+      if not view or not api.nvim_win_is_valid(win) or api.nvim_win_get_buf(win) ~= buf then
+        windows[win] = nil
+      else
+        local path = view.directory and view.path or parent(view.path)
+        shown[buf] = true
+        if dirs[path] == nil then
+          dirs[path] = has_git and vim.fs.root(path, '.git') or false
+          directories[path] = directory_watch(path, directories[path])
+        end
+        local root = dirs[path] or nil
+        if root and not roots[root] then
+          repos[root] = repo_watch(root, repos[root])
+          roots[root] = true
+        end
+        local repo = root and repos[root]
+        if view.git_root ~= root or view.repo and view.repo ~= repo then
+          if view.marks and #view.marks > 0 then
+            api.nvim_buf_clear_namespace(view.buf, ns, 0, -1)
+          end
+          view.paint_tick, view.marks = nil, nil
+        end
+        view.repo, view.git_root, view.watch = repo, root, directories[path]
+        check(view)
+      end
+    end
+    for buf, view in pairs(views) do
+      if not shown[buf] then
+        view.repo, view.watch, view.painted_children = nil, nil, nil
+      end
+    end
+    for path, dir in pairs(directories) do
+      if dirs[path] == nil then
+        if dir.handle then
+          close(dir.handle)
+        end
+        directories[path] = nil
+      end
+    end
+    for root, repo in pairs(repos) do
+      if not roots[root] then
+        close_repo(repo)
+        repos[root] = nil
+      end
+    end
+    if next(windows) then
+      queue_work(0)
+    elseif timer then
+      close(timer)
+      timer = nil
+    end
+  end
+
+  local function queue_reconcile()
+    if reconcile_queued then
+      return
+    end
+    reconcile_queued = true
+    vim.schedule(function()
+      if reconcile_queued then
+        reconcile()
+      end
+    end)
+  end
+
+  local function forget(explorer)
+    explorer.pending = false
+    for buf in pairs(explorer.views) do
+      views[buf] = nil
+    end
+    explorers[explorer.tab] = nil
+    queue_reconcile()
+  end
+
+  local function manual(view, toggle)
+    if not MiniFiles.get_explorer_state() then
+      return
+    end
+    if not toggle then
+      reconcile()
+    end
+    if not refresh(view.explorer, toggle) then
+      vim.notify('MiniFiles: synchronize or undo pending edits first', vim.log.levels.WARN)
+      return
+    end
+    if not toggle and view.repo and not view.repo.running then
+      view.repo.dirty = true
+    end
+    queue_work(0)
+  end
+
+  local function au(event, pattern, callback)
+    api.nvim_create_autocmd(event, { group = group, pattern = pattern, callback = callback })
+  end
+
+  au('User', 'MiniFilesBufferUpdate', function(args)
+    local buf = args.data.buf_id
+    local reread = sorted_path
+    sorted_path = nil
+    local view = views[buf]
+    if not view then
+      local path = api.nvim_buf_get_name(buf):match '^minifiles://%d+/(.+)$'
+      local stat = path and uv.fs_stat(path)
+      if not stat then
         return
       end
-    end
-
-    for _, tabpage in ipairs(vim.api.nvim_list_tabpages()) do
-      local win_id = vim.api.nvim_tabpage_list_wins(tabpage)[1]
-      if win_id then
-        vim.api.nvim_win_call(win_id, function()
-          if MiniFiles.get_explorer_state() then
-            -- Supplying a content option makes refresh reread directory contents.
-            -- Unlike synchronize(), refresh never applies filesystem actions.
-            MiniFiles.refresh { content = { sort = MiniFiles.config.content.sort } }
-          end
-        end)
-      end
-    end
-    vim.schedule(sync_active_views)
-  end
-
-  queue_filesystem_refresh = function()
-    close_timer(refresh_timer)
-    refresh_timer = uv.new_timer()
-    local timer = refresh_timer
-    timer:start(
-      debounce_ms,
-      0,
-      vim.schedule_wrap(function()
-        if refresh_timer ~= timer then
-          return
-        end
-        close_timer(timer)
-        refresh_timer = nil
-        refresh_explorers()
-      end)
-    )
-  end
-
-  ---@param path string
-  ---@param repo_root string|nil
-  local function start_directory_watcher(path, repo_root)
-    local handle = uv.new_fs_event()
-    local ok = handle:start(
-      path,
-      {},
-      vim.schedule_wrap(function(err)
-        if err or not directory_watchers[path] then
-          return
-        end
-        queue_filesystem_refresh()
-        if repo_root and repository_watchers[repo_root] then
-          queue_git_refresh(repo_root)
-        end
-      end)
-    )
-    if ok then
-      directory_watchers[path] = handle
-    else
-      close_handle(handle)
-    end
-  end
-
-  ---@param repo_root string
-  local function start_repository_watchers(repo_root)
-    local paths = {}
-    local git_dir = get_git_dir(repo_root)
-    if git_dir then
-      paths[git_dir] = true
-      local common_dir = get_common_git_dir(git_dir)
-      if common_dir then
-        paths[common_dir] = true
-      end
-    end
-
-    local handles = {}
-    for path in pairs(paths) do
-      local handle = uv.new_fs_event()
-      local ok = handle:start(
-        path,
-        {},
-        vim.schedule_wrap(function(err)
-          if not err and repository_watchers[repo_root] then
-            queue_git_refresh(repo_root)
-          end
-        end)
-      )
-      if ok then
-        table.insert(handles, handle)
-      else
-        close_handle(handle)
-      end
-    end
-    repository_watchers[repo_root] = handles
-  end
-
-  ---Keep watchers exactly aligned with MiniFiles windows in every tab page.
-  sync_active_views = function()
-    ---@type table<integer, { dir: string, repo: string|nil }>
-    local next_buffers = {}
-    local wanted_dirs, wanted_repos = {}, {}
-
-    for _, tabpage in ipairs(vim.api.nvim_list_tabpages()) do
-      for _, win_id in ipairs(vim.api.nvim_tabpage_list_wins(tabpage)) do
-        local buf_id = vim.api.nvim_win_get_buf(win_id)
-        local name = vim.api.nvim_buf_get_name(buf_id)
-        local dir = name:find '^minifiles://' and get_mini_dir(buf_id) or nil
-        if dir and (uv.fs_stat(dir) or {}).type == 'directory' then
-          local repo = get_repo_root(dir)
-          next_buffers[buf_id] = { dir = dir, repo = repo }
-          wanted_dirs[dir] = repo or false
-          if repo then
-            wanted_repos[repo] = true
-          end
+      local tab = api.nvim_get_current_tabpage()
+      local explorer = explorers[tab] or { tab = tab, views = {} }
+      explorers[tab] = explorer
+      view = { buf = buf, path = path, directory = stat.type == 'directory', explorer = explorer }
+      views[buf], explorer.views[buf] = view, view
+      if view.directory then
+        api.nvim_buf_attach(buf, false, {
+          on_lines = function()
+            if not updating and explorer.pending then
+              queue_work(0)
+            end
+          end,
+        })
+        for _, binding in ipairs {
+          { 'R', 'Refresh files' },
+          { 'g.', 'Toggle dotfiles', 'hide_dots' },
+          { 'gI', 'Toggle Git ignored files', 'hide_ignored' },
+        } do
+          vim.keymap.set('n', binding[1], function()
+            manual(view, binding[3])
+          end, { buffer = buf, desc = binding[2] })
         end
       end
     end
-    active_buffers = next_buffers
-
-    for path, handle in pairs(directory_watchers) do
-      if wanted_dirs[path] == nil then
-        close_handle(handle)
-        directory_watchers[path] = nil
-      end
+    if view.directory then
+      view.lines = api.nvim_buf_get_lines(buf, 0, -1, false)
+      view.clean_tick = api.nvim_buf_get_changedtick(buf)
     end
-    for path, repo in pairs(wanted_dirs) do
-      if not directory_watchers[path] then
-        start_directory_watcher(path, repo or nil)
-      end
+    if updating or not view.stamp or not view.directory or reread == view.path then
+      view.stamp = stamp(view.path)
+      view.pending = false
+      view.classified, view.inherited = classification(view, cached_repo(view.path))
     end
-
-    for repo_root, handles in pairs(repository_watchers) do
-      if not wanted_repos[repo_root] then
-        for _, handle in ipairs(handles) do
-          close_handle(handle)
-        end
-        repository_watchers[repo_root] = nil
-        close_timer(git_timers[repo_root])
-        git_timers[repo_root] = nil
-        git_status_cache[repo_root] = nil
-        git_requests[repo_root] = nil
-        fallback_refresh_ms[repo_root] = nil
-      end
+    if not updating then
+      queue_work(0)
     end
-    for repo_root in pairs(wanted_repos) do
-      if not repository_watchers[repo_root] then
-        start_repository_watchers(repo_root)
-      end
-    end
+  end)
 
-    for buf_id, timer in pairs(overlay_timers) do
-      if not active_buffers[buf_id] then
-        close_timer(timer)
-        overlay_timers[buf_id] = nil
-      end
-    end
-    for buf_id in pairs(active_buffers) do
-      update_git_status(buf_id)
-    end
-
-    if next(active_buffers) == nil then
-      close_timer(refresh_timer)
-      refresh_timer = nil
-    end
-  end
-
-  local function on_explorer_open()
-    vim.schedule(sync_active_views)
-  end
-
-  local function on_explorer_close()
-    -- The event fires just before closing, so defer re-scoping until its windows
-    -- are gone. Other tab pages can still have an active explorer.
-    vim.schedule(sync_active_views)
-  end
-
-  ---@param args table
-  local function on_buffer_update(args)
-    local buf_id = args.data and args.data.buf_id
-    if not buf_id then
+  au('User', 'MiniFilesWindowUpdate', function(args)
+    local win, buf = args.data.win_id, args.data.buf_id
+    if windows[win] == buf or (not windows[win] and not views[buf]) then
       return
     end
-    local dir = get_mini_dir(buf_id)
-    if dir and (uv.fs_stat(dir) or {}).type == 'directory' then
-      clean_directory_lines[buf_id] = vim.api.nvim_buf_get_lines(buf_id, 0, -1, false)
+    windows[win] = views[buf] and buf or nil
+    queue_reconcile()
+  end)
+  au('User', 'MiniFilesExplorerClose', function()
+    local explorer = explorers[api.nvim_get_current_tabpage()]
+    if explorer then
+      forget(explorer)
     end
-    vim.schedule(sync_active_views)
-
-    close_timer(overlay_timers[buf_id])
-    local timer = uv.new_timer()
-    overlay_timers[buf_id] = timer
-    timer:start(
-      80,
-      0,
-      vim.schedule_wrap(function()
-        if overlay_timers[buf_id] ~= timer then
-          return
-        end
-        close_timer(timer)
-        overlay_timers[buf_id] = nil
-        update_git_status(buf_id)
-      end)
-    )
-  end
-
-  vim.api.nvim_create_autocmd('BufWipeout', {
-    group = augroup 'clean_content',
-    callback = function(args)
-      clean_directory_lines[args.buf] = nil
-    end,
-  })
-
-  vim.api.nvim_create_autocmd('User', {
-    group = augroup 'live_start',
-    pattern = 'MiniFilesExplorerOpen',
-    callback = on_explorer_open,
-  })
-
-  vim.api.nvim_create_autocmd('User', {
-    group = augroup 'live_close',
-    pattern = 'MiniFilesExplorerClose',
-    callback = on_explorer_close,
-  })
-
-  vim.api.nvim_create_autocmd('User', {
-    group = augroup 'live_update',
-    pattern = 'MiniFilesBufferUpdate',
-    callback = on_buffer_update,
-  })
-
-  vim.api.nvim_create_autocmd({ 'BufWritePost', 'FocusGained' }, {
-    group = augroup 'live_git',
-    callback = function()
-      for repo_root in pairs(repository_watchers) do
-        queue_git_refresh(repo_root)
+  end)
+  au('WinClosed', '*', function(args)
+    local win = tonumber(args.match)
+    if windows[win] then
+      windows[win] = nil
+      queue_reconcile()
+    end
+  end)
+  au('TabClosed', '*', function()
+    for tab, explorer in pairs(explorers) do
+      if not api.nvim_tabpage_is_valid(tab) then
+        forget(explorer)
       end
-    end,
-  })
-
-  -- Filesystem watchers are directory-scoped and some platforms coalesce events.
-  -- An idle, throttled refresh covers missed/deep worktree changes without polling.
-  vim.api.nvim_create_autocmd('CursorHold', {
-    group = augroup 'live_fallback',
-    callback = function()
-      local current_ms = now_ms()
-      local refresh_files = false
-      for repo_root in pairs(repository_watchers) do
-        if current_ms - (fallback_refresh_ms[repo_root] or 0) >= fallback_interval_ms then
-          fallback_refresh_ms[repo_root] = current_ms
-          queue_git_refresh(repo_root)
-          refresh_files = true
+    end
+  end)
+  au('BufWipeout', '*', function(args)
+    local view = views[args.buf]
+    if view then
+      views[args.buf], view.explorer.views[args.buf] = nil, nil
+      queue_reconcile()
+    end
+  end)
+  au({ 'TextChanged', 'InsertLeave', 'TabEnter' }, '*', function(args)
+    local explorer = explorers[api.nvim_get_current_tabpage()]
+    if not explorer then
+      return
+    end
+    if args.event == 'TabEnter' then
+      for _, buf in pairs(windows) do
+        local view = views[buf]
+        if view and view.explorer == explorer then
+          check(view)
         end
       end
-      if refresh_files then
-        queue_filesystem_refresh()
+    end
+    if explorer.pending or views[args.buf] then
+      queue_work(0)
+    end
+  end)
+  au('ModeChanged', '*:n', function()
+    local explorer = explorers[api.nvim_get_current_tabpage()]
+    if explorer and explorer.pending then
+      queue_work(0)
+    end
+  end)
+  au('BufWritePost', '*', function(args)
+    local repo = cached_repo(parent(api.nvim_buf_get_name(args.buf)))
+    if repo then
+      repo.dirty = true
+      queue_work()
+    end
+  end)
+  au({ 'FocusGained', 'CursorHold' }, '*', function(args)
+    local now = uv.now()
+    for _, dir in pairs(directories) do
+      if args.event == 'FocusGained' or now - dir.last_check >= interval then
+        dir.last_check, dir.dirty = now, true
+        queue_reconcile()
       end
-    end,
-  })
-
-  vim.api.nvim_create_autocmd('TabEnter', {
-    group = augroup 'live_tab',
-    callback = function()
-      if MiniFiles.get_explorer_state() then
-        queue_filesystem_refresh()
-      else
-        vim.schedule(sync_active_views)
-      end
-    end,
-  })
+    end
+  end)
 end
 
 return M

@@ -8,7 +8,7 @@ return {
       require('auto-dark-mode').setup {
         set_dark_mode = function()
           vim.o.background = 'dark'
-          vim.cmd.colorscheme 'kanagawa-paper-ink'
+          vim.cmd.colorscheme(nixInfo('kanagawa-paper-ink', 'settings', 'colorscheme'))
         end,
         set_light_mode = function()
           vim.o.background = 'light'

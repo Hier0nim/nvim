@@ -1,3 +1,30 @@
+local ts_root
+local compilers = {}
+
+---Use the same workspace and compiler for detection and startup. A local
+---TypeScript 6 installation takes precedence over a global TypeScript 7.
+---@param name string
+local function configure_typescript(name)
+  ts_root = ts_root or vim.lsp.config.ts_ls.root_dir
+  vim.lsp.config(name, {
+    root_dir = function(bufnr, on_dir)
+      ts_root(bufnr, function(root)
+        if compilers[root] == nil then
+          local bin = root .. '/node_modules/.bin/tsc'
+          if vim.fn.executable(bin) == 0 then bin = vim.fn.exepath 'tsc' end
+          local output = bin ~= '' and vim.system({ bin, '--version' }, { text = true }):wait(3000)
+          local version = output and vim.version.parse(output.stdout or '')
+          compilers[root] = version and version.major >= 7 and bin or false
+        end
+        if name == (compilers[root] and 'tsc' or 'ts_ls') then on_dir(root) end
+      end)
+    end,
+    cmd = name == 'tsc' and function(dispatchers, config)
+      return vim.lsp.rpc.start({ compilers[config.root_dir], '--lsp', '--stdio' }, dispatchers)
+    end or nil,
+  })
+end
+
 return {
   {
     'nvim-lspconfig',
@@ -38,7 +65,7 @@ return {
   {
     'plenary.nvim',
     auto_enable = true,
-    dep_of = { 'easy-dotnet.nvim' },
+    dep_of = { 'easy-dotnet.nvim', 'neotest' },
   },
   {
     'tiny-code-action.nvim',
@@ -99,7 +126,7 @@ return {
           'json-lsp',
           'yaml-language-server',
           'eslint-lsp',
-          'basedpyright',
+          'ty',
           'ruff',
           'bash-language-server',
           'stylua',
@@ -158,10 +185,6 @@ return {
       filetypes = { 'nix' },
       settings = {
         nixd = {
-          nixpkgs = {
-            expr = [[import <nixpkgs> {}]],
-          },
-          options = {},
           formatting = {
             command = { 'nixfmt' },
           },
@@ -174,52 +197,38 @@ return {
       },
     },
   },
-  { 'ts_ls', for_cat = 'web', lsp = {} },
+  { 'tsc', for_cat = 'web', lsp = {}, load = configure_typescript },
+  { 'ts_ls', for_cat = 'web', lsp = {}, load = configure_typescript },
   { 'html', for_cat = 'web', lsp = {} },
   { 'cssls', for_cat = 'web', lsp = {} },
   { 'jsonls', for_cat = 'web', lsp = { filetypes = { 'json', 'jsonc', 'json5' } } },
   { 'yamlls', for_cat = 'web', lsp = {} },
   { 'eslint', for_cat = 'web', lsp = {} },
   {
-    'basedpyright',
+    'ty',
     for_cat = 'python',
     lsp = {
-      filetypes = { 'python' },
-      settings = {
-        basedpyright = {
-          analysis = {
-            typeCheckingMode = 'standard',
-            diagnosticMode = 'openFilesOnly',
-          },
-        },
-      },
+      capabilities = { workspace = { didChangeWatchedFiles = { dynamicRegistration = true } } },
+      settings = {},
+      before_init = function(_, config)
+        local python = require('util.python').resolve(config.root_dir)
+        config.settings.ty = vim.tbl_deep_extend('keep', config.settings.ty or {}, {
+          configuration = { environment = { python = python } },
+        })
+      end,
     },
   },
   {
     'ruff',
     for_cat = 'python',
-    lsp = {
-      filetypes = { 'python' },
-      init_options = {
-        settings = {
-          showSyntaxErrors = true,
-        },
-      },
-    },
+    -- ty already reports syntax errors.
+    lsp = { init_options = { settings = { showSyntaxErrors = false } } },
   },
   {
     'bashls',
     for_cat = 'shell',
     lsp = {
       filetypes = { 'sh', 'bash' },
-    },
-  },
-  {
-    'nushell',
-    for_cat = 'shell',
-    lsp = {
-      cmd = { 'nu', '--lsp' },
-      filetypes = { 'nu' },
     },
   },
 }

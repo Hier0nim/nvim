@@ -1,12 +1,34 @@
+-- Project files share the XML filetype with unrelated documents.
+if nixInfo.has_category 'dotnet' then
+  vim.api.nvim_create_autocmd({ 'BufReadPre', 'BufNewFile' }, {
+    pattern = { '*.cs', '*.csproj', '*.fsproj', '*.sln', '*.slnx', '*.props' },
+    callback = function(args)
+      nixInfo.lze.trigger_load 'easy-dotnet.nvim'
+      local dotnet = require 'easy-dotnet'
+      local map = require('util.leader')(args.buf)
+      map('rr', dotnet.run_profile_default, 'Run default project')
+      if nixInfo.has_category 'debug' then map('rd', dotnet.debug_profile_default, 'Debug default project') end
+      map('rb', dotnet.build_default_quickfix, 'Build default project')
+      map('rB', dotnet.build_solution, 'Build solution')
+      map('rw', dotnet.watch_default, 'Watch default project')
+      map('rs', '<cmd>Dotnet stop<CR>', 'Stop running job')
+      map('rm', '<cmd>Dotnet<CR>', 'Dotnet action menu')
+      map('tt', '<cmd>Dotnet testrunner<CR>', 'Toggle test runner')
+      if vim.fs.ext(args.file) == 'cs' then
+        map('ci', '<cmd>Dotnet lsp fixusings<CR>', 'Remove unnecessary usings')
+      end
+    end,
+  })
+end
+
 return {
   {
     'easy-dotnet.nvim',
     auto_enable = true,
-    ft = { 'cs', 'csproj', 'fsproj', 'sln', 'slnx' },
     cmd = { 'Dotnet' },
     ---Configure easy-dotnet.nvim.
     after = function()
-      vim.cmd.packadd('nvim-dap')
+      if nixInfo.has_category 'debug' then nixInfo.lze.trigger_load 'nvim-dap' end
 
       require('easy-dotnet').setup {
         picker = 'snacks',
@@ -20,7 +42,7 @@ return {
           restart_roslyn_on_branch_change = true,
         },
         debugger = {
-          auto_register_dap = true,
+          auto_register_dap = nixInfo.has_category 'debug',
           console = 'integratedTerminal',
           apply_value_converters = true,
           bin_path = nil,
@@ -63,39 +85,6 @@ return {
           use_clipboard_json = { behavior = 'never', register = '+' },
         },
       }
-
-      -- Buffer-local .NET run/test keymaps
-      vim.api.nvim_create_autocmd('FileType', {
-        group = vim.api.nvim_create_augroup('DotnetKeymaps', { clear = true }),
-        pattern = { 'cs', 'csproj', 'fsproj', 'sln', 'slnx' },
-        desc = 'Buffer-local .NET keymaps',
-        callback = function(args)
-          local opts = { buffer = args.buf }
-
-          vim.keymap.set('n', '<leader>rr', function() require('easy-dotnet').run_profile_default() end,
-            vim.tbl_extend('force', opts, { desc = 'Run default project' }))
-          vim.keymap.set('n', '<leader>rd', function() require('easy-dotnet').debug_profile_default() end,
-            vim.tbl_extend('force', opts, { desc = 'Debug default project' }))
-          vim.keymap.set('n', '<leader>rb', function() require('easy-dotnet').build_default_quickfix() end,
-            vim.tbl_extend('force', opts, { desc = 'Build default project' }))
-          vim.keymap.set('n', '<leader>rB', function() require('easy-dotnet').build_solution() end,
-            vim.tbl_extend('force', opts, { desc = 'Build solution' }))
-          vim.keymap.set('n', '<leader>rw', function() require('easy-dotnet').watch_default() end,
-            vim.tbl_extend('force', opts, { desc = 'Watch default project' }))
-          vim.keymap.set('n', '<leader>rs', '<cmd>Dotnet stop<CR>',
-            vim.tbl_extend('force', opts, { desc = 'Stop running job' }))
-          vim.keymap.set('n', '<leader>rm', '<cmd>Dotnet<CR>',
-            vim.tbl_extend('force', opts, { desc = 'Dotnet action menu' }))
-          vim.keymap.set('n', '<leader>tt', '<cmd>Dotnet testrunner<CR>',
-            vim.tbl_extend('force', opts, { desc = 'Toggle test runner' }))
-        end,
-      })
-
-      -- Trigger for current buffer if it matches
-      local ft = vim.bo.filetype
-      if ft == 'cs' or ft == 'csproj' or ft == 'fsproj' or ft == 'sln' or ft == 'slnx' then
-        vim.api.nvim_exec_autocmds('FileType', { pattern = ft })
-      end
     end,
   },
 }

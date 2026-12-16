@@ -2,24 +2,27 @@ return {
   {
     'conform.nvim',
     auto_enable = true,
+    cmd = 'Format',
     keys = {
-      { '<leader>cf', desc = '[C]ode [F]ormat' },
+      { '<leader>cf', mode = { 'n', 'x' }, desc = 'Format' },
     },
     ---Configure Conform and its formatting keymap.
     after = function()
       local conform = require 'conform'
 
+      local web = { 'prettierd', 'prettier', stop_after_first = true }
       conform.setup {
         formatters_by_ft = {
           lua = { 'stylua' },
-          typescript = { 'prettierd' },
-          javascript = { 'prettierd' },
-          typescriptreact = { 'prettierd' },
-          javascriptreact = { 'prettierd' },
-          json = { 'prettierd' },
-          html = { 'prettierd' },
-          css = { 'prettierd' },
-          yaml = { 'prettierd' },
+          typescript = web,
+          javascript = web,
+          typescriptreact = web,
+          javascriptreact = web,
+          json = web,
+          jsonc = web,
+          html = web,
+          css = web,
+          yaml = web,
           python = { 'ruff_format' },
           sh = { 'shfmt' },
           bash = { 'shfmt' },
@@ -35,7 +38,8 @@ return {
         }
       end
 
-      vim.keymap.set({ 'n', 'v' }, '<leader>cf', format_with_conform, { desc = '[C]ode [F]ormat' })
+      vim.api.nvim_create_user_command('Format', format_with_conform, { desc = 'Format current buffer' })
+      vim.keymap.set({ 'n', 'x' }, '<leader>cf', format_with_conform, { desc = 'Format' })
     end,
   },
   {
@@ -67,6 +71,7 @@ return {
         vim.api.nvim_create_autocmd('User', {
           pattern = 'MiniFilesBufferCreate',
           callback = function(args)
+            if not nixInfo.has_category 'dotnet' then return end
             local buf_id = args.data.buf_id
             vim.keymap.set('n', '<leader>a', function()
               local entry = MiniFiles.get_fs_entry()
@@ -74,7 +79,7 @@ return {
                 return
               end
               local target_dir = entry.fs_type == 'file' and vim.fn.fnamemodify(entry.path, ':h') or entry.path
-              MiniFiles.close()
+              if not MiniFiles.close() then return end
               nixInfo.lze.trigger_load('easy-dotnet.nvim')
               require('easy-dotnet').create_new_item(target_dir)
             end, { buffer = buf_id, desc = 'Create .NET item' })
@@ -93,6 +98,8 @@ return {
       require('mini.ai').setup {
         mappings = { around_next = '', inside_next = '', around_last = '', inside_last = '', goto_left = '', goto_right = '' },
       }
+      require('mini.align').setup()
+      require('mini.move').setup()
       require('mini.pairs').setup()
       require('mini.splitjoin').setup { mappings = { toggle = 'gS', split = '', join = '' } }
       require('mini.surround').setup {

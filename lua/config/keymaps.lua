@@ -1,4 +1,5 @@
-vim.keymap.set('n', '<Esc>', '<cmd>nohlsearch<CR>', { desc = 'Clear search highlight' })
+-- Keep Neovim's clear-search and multicursor behavior before remapping Ctrl-L.
+vim.keymap.set('n', '<Esc>', vim.fn.maparg('<C-l>', 'n'), { desc = 'Clear search highlight and cursors' })
 
 vim.keymap.set('n', '<C-d>', '<C-d>zz', { desc = 'Scroll down' })
 vim.keymap.set('n', '<C-u>', '<C-u>zz', { desc = 'Scroll up' })
